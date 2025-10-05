@@ -3,7 +3,7 @@ from dotenv import load_dotenv
 from sentinelhub.geometry import BBox
 from sentinelhub.data_collections import DataCollection
 from sentinelhub.constants import CRS
-import geopandas as gpd
+# import geopandas as gpd
 
 # Load environment variables from .env file
 load_dotenv()
@@ -11,6 +11,23 @@ load_dotenv()
 # --- Sentinel Hub API Credentials ---
 API_CLIENT_ID = os.getenv("SENTINEL_CLIENT_ID")
 API_CLIENT_SECRET = os.getenv("SENTINEL_CLIENT_SECRET")
+
+##getting the bbox of gaizantep using GEOJSON
+# data_dir = os.path.join(os.path.dirname(__file__), "data")
+# geo_path = os.path.join(data_dir, "gaizantep.geojson")
+# city_boundary = gpd.read_file(geo_path)
+
+# # Get the total bounds of the entire shape
+# bounds = city_boundary.total_bounds
+
+# # The 'bounds' array is [west, south, east, north]
+# west, south, east, north = bounds
+
+# print(
+#     f'GAZIANTEP_BBOX = {{\n    "west": {west},\n    "south": {south},\n    "east": {east},\n    "north": {north},\n}}'
+# )
+
+# gaziantep_coords_wgs84 = (west, south, east, north)
 
 
 gaziantep_city_coords = (37.28, 37.00, 37.42, 37.10) 
