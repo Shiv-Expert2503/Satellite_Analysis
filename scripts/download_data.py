@@ -1,7 +1,7 @@
 import os
 import sys
 import logging
-from datetime import datetime
+# from datetime import datetime
 import numpy as np
 import rasterio
 from rasterio.transform import from_bounds
@@ -14,7 +14,7 @@ from sentinelhub.data_collections import DataCollection
 from sentinelhub.constants import MimeType, CRS  
 from sentinelhub.config import SHConfig
 from sentinelhub.api.catalog import SentinelHubCatalog
-
+from shapely.geometry import Polygon
 logging.basicConfig(level=logging.INFO)
 
 # Evalscript for true-color (RGB) from Sentinel-2
@@ -44,7 +44,6 @@ def normalize_to_8bit(image_data):
         return normalized.astype(np.uint8)
     return image_data
 
-
 def main():
     sh_config = SHConfig()
     if not config.API_CLIENT_ID or not config.API_CLIENT_SECRET:
@@ -58,8 +57,11 @@ def main():
 
     catalog = SentinelHubCatalog(config=sh_config)
     logging.info(f"Using BBox (WGS84): {config.GAZIANTEP_BBOX}")
+    
+    # Get the geometry and area of your BBox for coverage calculation
+    bbox_poly = config.GAZIANTEP_BBOX.geometry
+    bbox_area = bbox_poly.area
 
-    # --- THIS IS THE UPDATED LOOP ---
     for job in config.DATA_ACQUISITION_PLAN:
         key = job["key"]
         collection = job["collection"]
@@ -68,9 +70,7 @@ def main():
         logging.info(f"--- Processing job: {key} for {collection.name} ({date_str}) ---")
         
         try:
-            start_date, end_date = date_str.split('/')
-            time_interval = (datetime.strptime(start_date, "%Y-%m-%d"), datetime.strptime(end_date, "%Y-%m-%d"))
-
+            time_interval = (date_str.split('/')[0], date_str.split('/')[1])
             cloud_cover_filter = f"eo:cloud_cover < {config.MAX_CLOUD_COVERAGE}" if collection == DataCollection.SENTINEL2_L2A else None
 
             search_iterator = catalog.search(
@@ -80,31 +80,75 @@ def main():
                 filter=cloud_cover_filter
             )
             
-            results = list(search_iterator)
-            if not results:
+            all_scenes = list(search_iterator)
+            if not all_scenes:
                 logging.warning(f"No scenes found for {key}. Skipping.")
                 continue
             
-            if collection == DataCollection.SENTINEL2_L2A:
-                best_scene = min(results, key=lambda x: x["properties"]["eo:cloud_cover"])
-                cloud_cover = best_scene["properties"]["eo:cloud_cover"]
-                logging.info(f"Found {len(results)} scenes. Best scene has {cloud_cover:.2f}% cloud cover.")
+            logging.info(f"Found {len(all_scenes)} potential scenes.")
+
+            # =========== Better coordinate parsing ===========
+            high_coverage_scenes = []
+            for scene in all_scenes:
+                try:
+                    # Handle different coordinate nesting structures
+                    coords = scene['geometry']['coordinates']
+                    
+                    # If coordinates are nested deeper (MultiPolygon or complex structure)
+                    if isinstance(coords[0][0][0], list):
+                        # This is likely a MultiPolygon, take the first polygon
+                        polygon_coords = coords[0][0]
+                    elif isinstance(coords[0][0], list):
+                        # This is a standard Polygon with holes, take the outer ring
+                        polygon_coords = coords[0]
+                    else:
+                        # This is already a simple coordinate list
+                        polygon_coords = coords
+                    
+                    # Ensure we have a list of [lon, lat] pairs
+                    if len(polygon_coords) > 0 and len(polygon_coords[0]) == 2:
+                        scene_poly = Polygon(polygon_coords)
+                        intersection_area = bbox_poly.intersection(scene_poly).area
+                        coverage = intersection_area / bbox_area
+                        
+                        # We only want scenes that cover at least 80% of our BBox (reduced threshold)
+                        if coverage > 0.8:
+                            scene['properties']['data_coverage'] = coverage
+                            high_coverage_scenes.append(scene)
+                    else:
+                        logging.warning("Invalid coordinate structure for scene, skipping.")
+                        
+                except Exception as geom_error:
+                    logging.warning(f"Failed to parse geometry for scene: {geom_error}")
+                    continue
+            
+            if not high_coverage_scenes:
+                logging.warning(f"No scenes found with >80% data coverage for {key}. Using best available scene.")
+                # Fallback: just use the scene with lowest cloud cover without coverage check
+                if collection == DataCollection.SENTINEL2_L2A:
+                    best_scene = min(all_scenes, key=lambda x: x["properties"]["eo:cloud_cover"])
+                else:
+                    best_scene = all_scenes[0]
             else:
-                best_scene = results[0]
-                logging.info(f"Found {len(results)} scenes. Selecting the first one.")
+                logging.info(f"Found {len(high_coverage_scenes)} scenes with high data coverage.")
+                # Now, from the best-covered scenes, find the one with the lowest cloud cover
+                if collection == DataCollection.SENTINEL2_L2A:
+                    best_scene = min(high_coverage_scenes, key=lambda x: x["properties"]["eo:cloud_cover"])
+                    cloud_cover = best_scene["properties"]["eo:cloud_cover"]
+                    coverage = best_scene['properties']['data_coverage']
+                    logging.info(f"Selected best scene with {cloud_cover:.2f}% cloud cover and {coverage:.2f} coverage.")
+                else:
+                    best_scene = high_coverage_scenes[0]
+            # =================================================================
 
             best_scene_timestamp = best_scene["properties"]["datetime"]
             best_scene_date_only = best_scene_timestamp[:10]
 
             if collection == DataCollection.SENTINEL2_L2A:
                 evalscript = evalscript_s2_true_color
-            else: # Sentinel-1
+            else:
                 evalscript = evalscript_s1_vv
             
-            
-            # 1. Transform the BBox from degrees (WGS84) to meters (UTM)
-            #    Gaziantep is in UTM Zone 37N
-            # bbox_utm = config.GAZIANTEP_BBOX.transform_bounds(CRS.UTM_37N)
             bbox_utm = config.GAZIANTEP_BBOX.transform_bounds(CRS("32637"))
             
             download_request = SentinelHubRequest(
@@ -113,32 +157,27 @@ def main():
                     "type": collection.api_id, "dataFilter": {"timeRange": {"from": best_scene_timestamp, "to": best_scene_timestamp}}
                 }],
                 responses=[SentinelHubRequest.output_response("default", MimeType.TIFF)],
-                # 2. Use the NEW BBox with meters for the request for better resolution
                 bbox=bbox_utm,
                 resolution=(10, 10),
                 config=sh_config
             )
-            # ================================================================
             
             desired_filename = f"{key}_{'s2' if collection == DataCollection.SENTINEL2_L2A else 's1'}_{best_scene_date_only}.tif"
             output_path = os.path.join(config.RAW_DATA_DIR, desired_filename)
             
             logging.info(f"Downloading image to {output_path}...")
-            # --- CLEANUP: Only download the data ONCE ---
             image_data = download_request.get_data(show_progress=True)[0]
             
             image_height, image_width = image_data.shape[:2]
             num_bands = image_data.shape[2] if len(image_data.shape) == 3 else 1
 
             if num_bands > 1:
-                # Transpose to (bands, height, width) for rasterio
                 image_data_reshaped = np.zeros((num_bands, image_height, image_width), dtype=np.uint8)
                 for i in range(num_bands):
                     image_data_reshaped[i] = normalize_to_8bit(image_data[:, :, i])
             else:
                 image_data_reshaped = np.expand_dims(normalize_to_8bit(image_data), axis=0)
             
-            # Define the metadata for the GeoTIFF file
             profile = {
                 'driver': 'GTiff', 'height': image_height, 'width': image_width,
                 'count': num_bands, 'dtype': 'uint8', 'crs': bbox_utm.crs.ogc_string(),
