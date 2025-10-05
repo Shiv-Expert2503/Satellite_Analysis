@@ -1,0 +1,45 @@
+1. installed geopandas to find the exact bbox of the city
+2. used python version 3.9
+
+
+3. For damage detection approach:
+
+----------------
+1. Select indices
+
+NDVI (Normalized Difference Vegetation Index):
+Vegetation loss can show collapsed green areas, but not very useful inside urban centers.
+
+NDBI (Normalized Difference Built-up Index):
+Built-up vs non-built-up. Collapsed areas often drop in NDBI.
+
+BAI (Burned Area Index):
+Useful if fires occurred after quake.
+
+dNDVI, dNDBI (differences):
+Pre-event index − Post-event index → shows change hotspots.
+
+2. Compute pre-event vs post-event
+
+Take Sentinel-2 image from Jan 2023 (pre-event).
+
+Take Sentinel-2 image from Feb 2023 (immediate post-event).
+
+Align them, then calculate:
+
+Change = Index_pre - Index_post
+
+
+Big differences = likely damage.
+
+3. Threshold or classify
+
+Apply a threshold (like >0.2 drop in NDBI = damaged area).
+
+Or feed difference maps into a simple classifier (unsupervised clustering like k-means).
+
+4. Validation
+
+Overlay with known damage reports (from UN, news, or Copernicus EMS).
+
+Adjust thresholds for better accuracy.
