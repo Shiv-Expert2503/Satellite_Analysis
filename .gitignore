@@ -216,3 +216,4 @@ learning.txt
 .vscode/
 methodology.txt
 test.py
+*.aux.xml
