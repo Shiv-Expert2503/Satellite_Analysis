@@ -31,6 +31,18 @@ evalscript_s1_vv = """
     function setup() { return { input: ["VV"], output: { bands: 1, sampleType: "FLOAT32" } }; }
     function evaluatePixel(sample) { return [sample.VV]; }
 """
+def normalize_to_8bit(image_data):
+    """Convert 16-bit satellite data to 8-bit for viewing"""
+    if image_data.dtype != np.uint8:
+        # Normalize to 0-255 range
+        image_min = np.percentile(image_data, 2)  # Remove extreme low values
+        image_max = np.percentile(image_data, 98)  # Remove extreme high values
+        
+        # Scale to 0-255
+        normalized = np.clip((image_data - image_min) / (image_max - image_min) * 255, 0, 255)
+        return normalized.astype(np.uint8)
+    return image_data
+
 
 def main():
     sh_config = SHConfig()
@@ -137,9 +149,23 @@ def main():
                 image_data_reshaped = np.expand_dims(image_data, axis=0)
 
             # visualizing under 8bit
+            # with rasterio.open(output_path, 'w', **profile) as dst:
+            #     dst.write(image_data_reshaped)
+
+            # visualizing under 16->8bit
+            if num_bands > 1:
+                image_data_reshaped = image_data.transpose(2, 0, 1)
+                # Normalize each band separately
+                for i in range(num_bands):
+                    image_data_reshaped[i] = normalize_to_8bit(image_data_reshaped[i])
+            else:
+                image_data_reshaped = np.expand_dims(normalize_to_8bit(image_data), axis=0)
+
+            # Update profile to use 8-bit
+            profile.update(dtype='uint8')
+
             with rasterio.open(output_path, 'w', **profile) as dst:
                 dst.write(image_data_reshaped)
-
 
             logging.info("Download complete.")
 
