@@ -9,10 +9,9 @@ from rasterio.transform import from_bounds
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 
-# Import necessary classes from the sentinelhub library
 from sentinelhub.api.process import SentinelHubRequest
 from sentinelhub.data_collections import DataCollection
-from sentinelhub.constants import MimeType
+from sentinelhub.constants import MimeType, CRS  
 from sentinelhub.config import SHConfig
 from sentinelhub.api.catalog import SentinelHubCatalog
 
@@ -32,13 +31,15 @@ evalscript_s1_vv = """
     function evaluatePixel(sample) { return [sample.VV]; }
 """
 def normalize_to_8bit(image_data):
-    """Convert 16-bit satellite data to 8-bit for viewing"""
+    """Convert satellite data to 8-bit for viewing"""
     if image_data.dtype != np.uint8:
-        # Normalize to 0-255 range
-        image_min = np.percentile(image_data, 2)  # Remove extreme low values
-        image_max = np.percentile(image_data, 98)  # Remove extreme high values
+        # Normalize to 0-255 range, handling potential division by zero
+        image_min = np.percentile(image_data, 2)
+        image_max = np.percentile(image_data, 98)
         
-        # Scale to 0-255
+        if image_max == image_min:
+            return np.zeros_like(image_data, dtype=np.uint8)
+            
         normalized = np.clip((image_data - image_min) / (image_max - image_min) * 255, 0, 255)
         return normalized.astype(np.uint8)
     return image_data
@@ -56,7 +57,8 @@ def main():
         os.makedirs(config.RAW_DATA_DIR)
 
     catalog = SentinelHubCatalog(config=sh_config)
-    logging.info(f" The coords are : {config.GAZIANTEP_BBOX}")
+    logging.info(f"Using BBox (WGS84): {config.GAZIANTEP_BBOX}")
+
     # --- THIS IS THE UPDATED LOOP ---
     for job in config.DATA_ACQUISITION_PLAN:
         key = job["key"]
@@ -69,7 +71,6 @@ def main():
             start_date, end_date = date_str.split('/')
             time_interval = (datetime.strptime(start_date, "%Y-%m-%d"), datetime.strptime(end_date, "%Y-%m-%d"))
 
-            # Create a filter for cloud cover only if it's Sentinel-2
             cloud_cover_filter = f"eo:cloud_cover < {config.MAX_CLOUD_COVERAGE}" if collection == DataCollection.SENTINEL2_L2A else None
 
             search_iterator = catalog.search(
@@ -81,96 +82,76 @@ def main():
             
             results = list(search_iterator)
             if not results:
-                logging.warning(f"No scenes found. Skipping.")  # noqa: F541
+                logging.warning(f"No scenes found for {key}. Skipping.")
                 continue
             
-            # Logic to select the best scene
             if collection == DataCollection.SENTINEL2_L2A:
                 best_scene = min(results, key=lambda x: x["properties"]["eo:cloud_cover"])
                 cloud_cover = best_scene["properties"]["eo:cloud_cover"]
                 logging.info(f"Found {len(results)} scenes. Best scene has {cloud_cover:.2f}% cloud cover.")
             else:
-                best_scene = results[0] # For Radar, just pick the first available
+                best_scene = results[0]
                 logging.info(f"Found {len(results)} scenes. Selecting the first one.")
 
             best_scene_timestamp = best_scene["properties"]["datetime"]
             best_scene_date_only = best_scene_timestamp[:10]
 
-            # --- LOGIC TO HANDLE BOTH S1 AND S2 ---
             if collection == DataCollection.SENTINEL2_L2A:
                 evalscript = evalscript_s2_true_color
-                num_bands = 3
-                file_prefix = "s2"
             else: # Sentinel-1
                 evalscript = evalscript_s1_vv
-                num_bands = 1
-                file_prefix = "s1"
             
-            # image_width, image_height = 2500,2500
-
+            
+            # 1. Transform the BBox from degrees (WGS84) to meters (UTM)
+            #    Gaziantep is in UTM Zone 37N
+            # bbox_utm = config.GAZIANTEP_BBOX.transform_bounds(CRS.UTM_37N)
+            bbox_utm = config.GAZIANTEP_BBOX.transform_bounds(CRS("32637"))
+            
             download_request = SentinelHubRequest(
                 evalscript=evalscript,
                 input_data=[{
-                    "type": collection.api_id,
-                    "dataFilter": {
-                        "timeRange": {
-                            "from": best_scene_timestamp,
-                            "to": best_scene_timestamp
-                        }
-                    }
+                    "type": collection.api_id, "dataFilter": {"timeRange": {"from": best_scene_timestamp, "to": best_scene_timestamp}}
                 }],
                 responses=[SentinelHubRequest.output_response("default", MimeType.TIFF)],
-                bbox=config.GAZIANTEP_BBOX,
-                resolution=(10, 10),  # <-- THIS IS THE FIX! Use resolution instead of size.
+                # 2. Use the NEW BBox with meters for the request for better resolution
+                bbox=bbox_utm,
+                resolution=(10, 10),
                 config=sh_config
             )
-
-            # After getting the data, get the actual width and height
-            image_data = download_request.get_data(show_progress=True)[0]
-            image_height, image_width, num_bands = image_data.shape if len(image_data.shape) == 3 else (image_data.shape[0], image_data.shape[1], 1)
-            print(image_height, image_width, num_bands)
+            # ================================================================
             
-            desired_filename = f"{key}_{file_prefix}_{best_scene_date_only}.tif"
+            desired_filename = f"{key}_{'s2' if collection == DataCollection.SENTINEL2_L2A else 's1'}_{best_scene_date_only}.tif"
             output_path = os.path.join(config.RAW_DATA_DIR, desired_filename)
             
             logging.info(f"Downloading image to {output_path}...")
+            # --- CLEANUP: Only download the data ONCE ---
             image_data = download_request.get_data(show_progress=True)[0]
             
-            bbox = config.GAZIANTEP_BBOX
-            profile = {
-                'driver': 'GTiff', 'height': image_height, 'width': image_width,
-                'count': num_bands, 'dtype': image_data.dtype, 'crs': str(bbox.crs),
-                'transform': from_bounds(bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y, image_width, image_height)
-            }
+            image_height, image_width = image_data.shape[:2]
+            num_bands = image_data.shape[2] if len(image_data.shape) == 3 else 1
 
             if num_bands > 1:
-                image_data_reshaped = image_data.transpose(2, 0, 1)
-            else:
-                image_data_reshaped = np.expand_dims(image_data, axis=0)
-
-            # visualizing under 8bit
-            # with rasterio.open(output_path, 'w', **profile) as dst:
-            #     dst.write(image_data_reshaped)
-
-            # visualizing under 16->8bit
-            if num_bands > 1:
-                image_data_reshaped = image_data.transpose(2, 0, 1)
-                # Normalize each band separately
+                # Transpose to (bands, height, width) for rasterio
+                image_data_reshaped = np.zeros((num_bands, image_height, image_width), dtype=np.uint8)
                 for i in range(num_bands):
-                    image_data_reshaped[i] = normalize_to_8bit(image_data_reshaped[i])
+                    image_data_reshaped[i] = normalize_to_8bit(image_data[:, :, i])
             else:
                 image_data_reshaped = np.expand_dims(normalize_to_8bit(image_data), axis=0)
-
-            # Update profile to use 8-bit
-            profile.update(dtype='uint8')
+            
+            # Define the metadata for the GeoTIFF file
+            profile = {
+                'driver': 'GTiff', 'height': image_height, 'width': image_width,
+                'count': num_bands, 'dtype': 'uint8', 'crs': bbox_utm.crs.ogc_string(),
+                'transform': from_bounds(bbox_utm.min_x, bbox_utm.min_y, bbox_utm.max_x, bbox_utm.max_y, image_width, image_height)
+            }
 
             with rasterio.open(output_path, 'w', **profile) as dst:
                 dst.write(image_data_reshaped)
 
-            logging.info("Download complete.")
+            logging.info(f"Successfully saved {output_path}")
 
         except Exception as e:
-            logging.error(f"An error occurred: {e}", exc_info=True)
+            logging.error(f"An error occurred during job {key}: {e}", exc_info=True)
 
 if __name__ == "__main__":
     main()
